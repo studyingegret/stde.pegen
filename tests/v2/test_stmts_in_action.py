@@ -121,7 +121,7 @@ from stde.pegen.v2.python_generator import ASTParseError
 from stde.pegen.v2.parser import ParseError
 
 from stde.pegen.v2.grammar import Grammar
-from stde.pegen.v2.build import generate_code_from_grammar, generate_parser_from_grammar, load_grammar_from_string
+from stde.pegen.v2.build import generate_code_from_grammar, generate_parser_from_code, generate_parser_from_grammar, load_grammar_from_string
 
 # TODO: Parameterize to also support @base CharBasedParser (?)
 
@@ -144,7 +144,9 @@ def test_return_stmt_simple() -> None:
     """)
     grammar = load_grammar_from_string(grammar_).grammar
     print(repr(grammar))
-    parser_class = generate_parser_from_grammar(grammar).parser_class
+    print(generate_code_from_grammar(grammar).parser_code)
+    parser_class = (p := generate_parser_from_grammar(grammar)).parser_class
+    print(p.parser_code)
     assert parser_class.from_text("a").start() == "Welcome back, a!"
     assert parser_class.from_text("abca").start() == "bbcc"
 
@@ -296,7 +298,9 @@ def test_invalid_common_indent_fails_grammar_parsing_phase(grammar: str, message
     """)
 ])
 def test_brace_immediately_after_action_is_ok(grammar: str) -> None:
-    parser_class = generate_parser_from_grammar(grammar).parser_class
+    parser_class = (p := generate_parser_from_grammar(grammar)).parser_class
+    print(repr(p.grammar))
+    print(p.parser_code)
     assert parser_class.from_text("").start() == 10
 
 
@@ -347,3 +351,35 @@ def test_whitespace_only_lines(grammar: str) -> None:
         "\n"
         ""
     )
+
+@pytest.mark.parametrize("grammar", [
+r"""
+start: {
+
+    x = 10
+    
+    y = x + 10
+    
+    for z in range(x, y):
+        
+        y += '''
+        
+            a
+        '''.count(" ") # should be 4
+    
+    return (
+        y
+    )
+}
+"""
+])
+def test_nls_and_indent_following_newline(grammar: str) -> None:
+    grammar_ = load_grammar_from_string(grammar).grammar
+    print(repr(grammar_))
+    parser_code = (p := generate_code_from_grammar(grammar_)).parser_code
+    assert parser_code is not None
+    print(parser_code)
+    parser_class = generate_parser_from_code(parser_code).parser_class
+    result = parser_class.from_text("").start()
+    assert result == 60
+

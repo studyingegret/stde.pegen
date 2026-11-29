@@ -14,6 +14,7 @@ import token
 import tokenize
 import textwrap
 from tokenize import TokenInfo
+from io import StringIO
 from stde.pegen.v2.parser import ParseError
 
 FAILURE = ResultFlag.FAILURE
@@ -21,6 +22,8 @@ FAILURE = ResultFlag.FAILURE
 from stde.pegen.v2.grammar import (
     Alt,
     Action,
+    ExprAction,
+    StmtsAction,
     GrammarItem,
     Cut,
     ExternDecl,
@@ -75,37 +78,45 @@ def _slice_line_col(text: str, start: Tuple[int, int], end: Tuple[int, int]) -> 
     return text[st:ed]
 
 def _start_end_line_col_to_index(text: str, start: Tuple[int, int], end: Tuple[int, int]) -> Tuple[int, int]:
-    """Convert (line, col) (both 0-based) to indexes."""
+    """Convert start, end (line, col) (both 0-based) to indexes."""
     # XXX: I think the assumptions of the assertions here still hold
     # because it's only used from _slice_line_col2
     # and ultimately `start` and `end` are positions that exist in original text
     # so return None case won't happen
-    assert (i := _forward_lines(text, 0, start[0], 0)) is not None
+
+    # Note: `-1` to offset the `+ 1` which normally points the index one right from the newline,
+    # but when `start[0]` is 0, there is no newline to move right from
+    assert (i := _forward_lines(text, 0, start[0], -1)) is not None
     st = i + 1 + start[1] # Not i + start[1], i is position of newline
     # Note: It's possible that a newline occurs at index `st`, so `left_limit` is `st`
-    # By the way, replacing `st` with `i + 1` will also work, but I'm not doing that
+    # By the way, replacing `st` with `i + 1` in below call will also work, but I'm not doing that
+    # Note 2: `i` instead of `i-1`: ?? Maybe because already offsetted once?
     assert (i := _forward_lines(text, st, end[0] - start[0], i)) is not None
     return (st, i + 1 + end[1])
 
-def _forward_lines(text: str, left_limit: int, n: int, zero_default: int) -> Optional[int]:
-    """Returns the position of the `n`-th newline after `left_limit` in `text`.
+def _line_col_to_index(text: str, linecol: Tuple[int, int]) -> int:
+    """Convert (line, col) (both 0-based) to index."""
+    # Note: `-1`: ditto
+    assert (line_pos := _forward_lines(text, 0, linecol[0], -1)) is not None
+    return line_pos + 1 + linecol[1]
 
-    If `text[left_limit]` is `"\n"`, it's included in the count, in the sense that
-    `_forward_lines(text, left_limit, 1, zero_default)` will be `left_limit`.
+def _forward_lines(text: str, start: int, n: int, if_n_zero: int) -> Optional[int]:
+    """Returns the position of the `n`-th newline after (including) `start` in `text`.
 
-    If `n` is 0, returns `zero_default`.
+    If `n` is 0, returns `if_n_zero`.
 
-    If there are less than `n` newlines after (including) `left_limit`, returns `None`.
+    If there are less than `n` newlines after (including) `start`, returns `None`.
     """
     if not n:
-        return zero_default
-    while n:
-        i = text.find("\n", left_limit)
+        return if_n_zero
+    while True:
+        i = text.find("\n", start)
         if i == -1:
             return None
         n -= 1
-        left_limit = i + 1
-    return i
+        if n == 0:
+            return i
+        start = i + 1
 
 
 class _ParseErrorFactory(Protocol):
@@ -305,12 +316,12 @@ class Base(DefaultParser):
                         f"Unexpected {'tab' if type == ' ' else 'space'}."
                         if line_without_indent[0] == other_type
                         else "Mixed whitespace indent on first line. "
-                            f"(Found unsupported whitespace char {line_without_indent[0]!r}"),
+                            f"(Found unsupported whitespace char {line_without_indent[0]!r}.)"),
                         # Point at the offending character
                         first_maybe_indented_lineno, dedent_chars - 1,
                         first_maybe_indented_line,
                         first_maybe_indented_lineno, dedent_chars - 1)
-                
+
                 # (I think splitlines is strongly justifiable here :) )
                 lines = text.splitlines()
                 for lineno, line in enumerate(lines):
@@ -328,7 +339,7 @@ class Base(DefaultParser):
                             message = f"Mixed indent: Expected indent made of {name_plural}, found {wrong_name}."
                         else:
                             message = f"Mixed indent: Unexpected unsupported indent character {line[colno]!r}."
-                        # If some mixed whitespace in common indent is on a whitespace-only line,
+                        # If some mixed whitespace in common indent is in a whitespace-only line,
                         # it might not be obvious from the error message
                         # Note: "Indent not enough" message cannot trigger when line is whitespace-only
                         notes = (["This line is whitespace-only, but must also have "
@@ -341,16 +352,29 @@ class Base(DefaultParser):
                             message, lineno, colno, line, lineno, colno, notes=notes)
 
                     lines[lineno] = line[dedent_chars:]
-                
+
                 code = "\n".join(lines)
-                
+
             else:
                 code = text
 
-            # TODO: Put `code` into a Python tokenizer
+            # Put `code` into a Python tokenizer
             # and split at NEWLINE tokens as strings.
-            #s = ...
-            s = code # for now
+            with StringIO(code) as sio:
+                token_gen = tokenize.generate_tokens(sio.readline)
+                # TODO: Deal with NLs immediately following NEWLINE
+                newline_poses = [_line_col_to_index(code, (t.start[0]-1, t.start[1]))
+                                 for t in token_gen if t.type == token.NEWLINE]
+            prev = -1
+            parts = []
+            for pos in newline_poses:
+                parts.append(code[prev+1:pos])
+                prev = pos
+            if prev + 1 < len(code):
+                parts.append(code[prev+1:]) #XXX: ?
+            if self._verbose:
+                print("  " * self._level + "## Parsed statements:", repr(parts))
+            return StmtsAction(parts)
         else:
             # Transform back to original code.
             #
@@ -421,12 +445,11 @@ class Base(DefaultParser):
             if self._verbose: #XXX: ...
                 import pickle
                 print("  " * self._level + "## Normalized:", pickle.dumps(tokens))
-        if self._verbose and is_stmts:
-            print("  " * self._level + "## Parsed code:", repr(s))
-        # TODO: Add a debug flag and clean debug printing around here
-        #if "LOCATIONS" not in s and "UNREACHABLE" not in s and not is_stmts:
-        #    ast.parse(s)
-        return Action(s, is_stmts)
+            # TODO: Add a debug flag and clean debug printing around here
+            # The code might only become valid Python after these placeholders are expanded.
+            #if "LOCATIONS" not in s and "UNREACHABLE" not in s and not is_stmts:
+            #    ast.parse(s)
+            return ExprAction(s)
 
     # Temporary trick (plan to make it built-in)
     # TODO: Remove

@@ -5,7 +5,7 @@ from typing import Any, AbstractSet, Dict, Iterator, List, Optional, Self, Set, 
 from stde.pegen.sccutils import find_cycles_in_scc, strongly_connected_components
 from stde.pegen.common import ValidationError
 from stde.pegen.v2.grammar import (
-    Action,
+    ExprAction,
     Alt,
     Cut,
     ExternDecl,
@@ -140,11 +140,11 @@ class ParserGenerator:
         #  Effectively: helper_name: ({g.separator} elem={g.node})* => list of `elem`s
         self.todo[helper_name] = Rule(helper_name, None, Rhs([Alt(
             [TopLevelItem(None, g.separator), TopLevelItem("elem", g.node)],
-            Action("elem"))]))
+            ExprAction("elem"))]))
         # name: elem={g.node} seq=helper_name => [elem] + seq
         self.todo[name] = Rule(name, None, Rhs([Alt(
             [TopLevelItem("elem", g.node), TopLevelItem("seq", NameLeaf(helper_name))],
-            Action("[elem] + seq"))]))
+            ExprAction("[elem] + seq"))]))
         return name
 
     def dedupe_and_add_var(self, name: str) -> str:

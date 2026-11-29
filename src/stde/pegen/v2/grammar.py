@@ -512,18 +512,28 @@ class Cut:
         return set()
 
 
-class Action:
-    def __init__(self, code: str, is_stmts: bool = False):
+class ExprAction:
+    def __init__(self, code: str):
         self.code = code
-        self.is_stmts = is_stmts
 
     #TODO: ...
     def __str__(self) -> str:
         return repr(self)
 
     def __repr__(self) -> str:
-        return (f"Action({self.code!r})" if not self.is_stmts
-                else f"Action({self.code!r}, is_stmts=True)")
+        return f"ExprAction({self.code!r})"
+
+
+class StmtsAction:
+    def __init__(self, parts: List[str]):
+        self.parts = parts
+
+    #TODO: ...
+    def __str__(self) -> str:
+        return repr(self)
+
+    def __repr__(self) -> str:
+        return f"StmtsAction({self.parts!r})"
 
 
 Plain = Union[Leaf, Group]
@@ -532,3 +542,4 @@ GrammarItem = Union[Rule, ExternDecl]
 RuleName = Tuple[str, Optional[str]]
 MetaTuple = Tuple[str, Optional[str]]
 LookaheadOrCut = Union[Lookahead, Forced, Cut]
+Action = Union[ExprAction, StmtsAction] # Both cases should be disjoint like an enum
