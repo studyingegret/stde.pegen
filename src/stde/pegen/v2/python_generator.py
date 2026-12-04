@@ -1,17 +1,20 @@
 import ast
+from contextlib import contextmanager
 from keyword import iskeyword
 import re
 import token
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Self, Sequence, Set, Text, TextIO, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Self, Sequence, Set, Text, TextIO, Tuple, TypeVar, cast
 #from io import TextIOBase
 
 from stde.pegen.common import ValidationError
 from stde.pegen.v2.validate import check_unreachable_rules
 
 from stde.pegen.v2.grammar import (
-    Action,
     Alt,
     Cut,
+    Action,
+    ExprAction,
+    StmtsAction,
     Forced,
     Gather,
     GrammarVisitor,
@@ -28,8 +31,16 @@ from stde.pegen.v2.grammar import (
     Rule,
     StringLeaf,
     Grammar,
+    RuleCompileType,
 )
 from stde.pegen.v2.parser_generator import ParserGenerator
+
+
+class ASTParseError(Exception):
+    """Raised when parsing the action code into an AST fails."""
+
+    def __str__(self) -> str:
+        return "Failed to parse action string into AST"
 
 
 #XXX: Should we change the shebang?
@@ -115,7 +126,7 @@ class _InvalidNodeVisitor(GrammarVisitor[bool]): #?
 # TODO?
 class _PythonCallMakerVisitor(GrammarVisitor[Tuple[Optional[str], str]]):
     """Translates grammar items to a 2-tuple of
-    - Capture variable name (None for no capture variable name) (`str | None`)
+    - Default capture variable name (None for no capture variable name) (`str | None`)
     - Matching code (`str`)
 
     Tuple[str | None, str] is the return type of all visitors.
@@ -225,6 +236,9 @@ class _PythonCallMakerVisitor(GrammarVisitor[Tuple[Optional[str], str]]):
             return "forced", f"self.force({expr}, {node.node.value!r})"
 
 
+#ActionT = TypeVar("ActionT", bound=Action, covariant=True)
+ActionT = TypeVar("ActionT", bound=Action) #XXX:?
+
 class _UsedNamesVisitor(ast.NodeVisitor):
     """TODO: Docstring"""
     def generic_visit(self, node: ast.AST) -> Set[str]:
@@ -281,6 +295,7 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
         self.action_ignore_variables: Set[str] = set()
         self.skip_actions = skip_actions
         self._rulename_to_methname: Dict[str, str] = {}
+        self._current_rule_compile_type: Optional[RuleCompileType] = None
 
     #TODO: Tests
     @classmethod
@@ -322,10 +337,11 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
                     self.print("try:")
                     with self.indent():
                         self.print(f"value = self.{self._rulename_to_methname[rulename]}()")
-                        self.print("return ParseFailure() if value is FAILURE else value")
+                        self.print("return ParseFailure.from_general_failure(self.diagnose(), None) "
+                                   "if value is FAILURE else value")
                     self.print("except ParseError as e:")
                     with self.indent():
-                        self.print("return ParseFailure(parse_exc=e)")
+                        self.print("return ParseFailure.from_raised_failure(e)")
 
             self.print()
             self.print(f"KEYWORDS = {tuple(sorted(self.callmakervisitor.keywords))}")
@@ -337,8 +353,14 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
 
     def alts_uses_locations(self, alts: Sequence[Alt]) -> bool:
         for alt in alts:
-            if alt.action and "LOCATIONS" in alt.action:
-                return True
+            if alt.action is not None:
+                match alt.action:
+                    case ExprAction(code=code):
+                        if "LOCATIONS" in code:
+                            return True
+                    case StmtsAction(parts=parts):
+                        if any("LOCATIONS" in part for part in parts):
+                            return True
             for item in map(lambda node: node.item, alt.items):
                 if isinstance(item, Group) and self.alts_uses_locations(item.rhs.alts):
                     return True
@@ -349,17 +371,25 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
             self.print(stmt)
         self.print(f"return {ret_val}")
 
+    @contextmanager
+    def set_current_rule_compile_type(self, compile_type: RuleCompileType) -> Iterator[None]:
+        assert self._current_rule_compile_type is None, "Nested `Rule`s shouldn't happen"
+        self._current_rule_compile_type = compile_type
+        try:
+            yield
+        finally:
+            self._current_rule_compile_type = None
+
+    @property
+    def current_rule_compile_type(self):
+        return self._current_rule_compile_type
+
     def visit_Rule(self, rule: Rule) -> None:
-        is_loop = rule.is_loop()
-        is_gather = rule.is_gather()
+        compile_type = rule.compile_type()
         rhs = rule.flatten()
         if rule.left_recursive:
-            if rule.leader:
-                self.print("@memoize_left_rec")
-            else:
-                # Non-leader rules in a cycle are not memoized,
-                # but they must still be logged.
-                self.print("@logger")
+            # Non-leader rules in a cycle are not memoized, but they must still be logged.
+            self.print("@memoize_left_rec" if rule.leader else "@logger")
         else:
             self.print("@memoize")
         node_type = rule.type or "Any"
@@ -380,17 +410,16 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
             if self.alts_uses_locations(rule.rhs.alts):
                 self.print("start_lineno, start_colno = self.start_of_rule_pos()")
                 self.print("")
-            if is_loop:
+            if compile_type == RuleCompileType.LOOP:
                 self.print("children = []")
-            self.visit(rhs, is_loop=is_loop, is_gather=is_gather)
-            if rule.name.startswith("_loop0_"):
+            with self.set_current_rule_compile_type(compile_type):
+                self.visit(rhs)
+            self.add_return(
                 # This feels okay, x* returning an empty list is not treated as failure,
                 # which is perfectly valid as signaling matching no repetitions
-                self.add_return("children")
-            elif rule.name.startswith("_loop1_"):
-                self.add_return("children or ResultFlag.FAILURE")
-            else:
-                self.add_return("FAILURE")
+                "children" if rule.name.startswith("_loop0_")
+                else "children or ResultFlag.FAILURE" if rule.name.startswith("_loop1_")
+                else "FAILURE")
 
         if rule.name.endswith("without_invalid"):
             self.return_cleanup_stmts.pop()
@@ -424,38 +453,22 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
                 #self.pre_action_stmts.append(f"{name} = {name}")
                 #self.action_ignore_variables.add(name)
 
-    def visit_Rhs(self, rhs: Rhs, is_loop: bool = False, is_gather: bool = False) -> None:
-        if is_loop:
+    def visit_Rhs(self, rhs: Rhs) -> None:
+        if self.current_rule_compile_type == RuleCompileType.LOOP:
             assert len(rhs.alts) == 1
         for alt in rhs.alts:
-            self.visit(alt, is_loop=is_loop, is_gather=is_gather)
+            self.visit(alt)
 
     def print_action(
         self,
-        action: Optional[str],
-        locations: bool,
-        unreachable: bool,
-        is_gather: bool,
-        is_loop: bool,
+        action: Optional[Action],
+        location_placeholders: bool,
         has_invalid: bool,
     ) -> None:
-        if not action:
-            names = [name for name in self.local_variable_names if name not in self.action_ignore_variables]
-            if is_gather:
-                assert len(names) == 2
-                action = f"[{names[0]}] + {names[1]}"
-            else:
-                if has_invalid:
-                    assert unreachable
-                    if TYPE_CHECKING: assert isinstance(action, str)
-                else:
-                    #...
-                    if len(names) == 1:
-                        action = f"{names[0]}"
-                    else:
-                        action = f"[{', '.join(names)}]"
-
-        if locations:
+        """If `action` contains LOCATIONS/UNREACHABLE placeholders,
+        they must be reified beforehand with e.g. `self._reify_action_placeholders`.
+        """
+        if location_placeholders:
             self.print("end_lineno, end_colno = self.end_of_rule_pos()")
             self.print("start = (start_lineno, start_colno)")
             self.print("end = (end_lineno, end_colno)")
@@ -463,35 +476,70 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
         for stmt in self.pre_action_stmts:
             self.print(stmt)
 
-        if is_loop:
-            self.print(f"children.append({action})")
+        if isinstance(action, StmtsAction):
+            assert self.current_rule_compile_type != RuleCompileType.LOOP, (
+                "LOOP compile type rules always have return-everything default action (ExprAction)")
+            for part in action.parts:
+                print("    "*self.level + part, file=self.file, end="")
+            if not action.parts[-1].endswith("\n"):
+                # No trailing newline at end of action code, compensate for it
+                # or the last line we just printed will amalgamate with the next line we print
+                self.print()
+            #XXX:?
+            #self.print("raise RuntimeError('Statements action did not return')")
+            return
+
+        if action is None:
+            # Make a default action
+            if has_invalid:
+                code = "" # XXX: ?
+            else:
+                names = [name for name in self.local_variable_names
+                         if name not in self.action_ignore_variables]
+                code = f"{names[0]}" if len(names) == 1 else f"[{', '.join(names)}]"
+        else:
+            assert isinstance(action, ExprAction)
+            code = action.code
+        if self.current_rule_compile_type == RuleCompileType.LOOP:
+            self.print(f"children.append({code})")
             self.print("mark = self.mark()")
         else:
-            self.add_return(f"{action}")
+            self.add_return(code)
 
-    def visit_Alt(self, alt: Alt, is_loop: bool, is_gather: bool) -> None:
+    def visit_Alt(self, alt: Alt) -> None:
         has_cut = any(isinstance(item.item, Cut) for item in alt.items)
         has_invalid = self.has_invalid(alt)
 
-        action_code = None if self.skip_actions else alt.action
-        if action_code is None and not is_gather and has_invalid:
-            action_code = "UNREACHABLE" #...
-
-        locations = False
-        unreachable = False
-        used = None
-        if action_code:
-            # Replace magic name in the action_code rule
-            if "LOCATIONS" in action_code:
-                locations = True
-                action_code = action_code.replace("LOCATIONS", self.location_formatting)
-            if "UNREACHABLE" in action_code:
-                unreachable = True
-                action_code = action_code.replace("UNREACHABLE", self.unreachable_formatting)
-
-            used = self.actually_used_names_in_action(action_code)
+        # None means no action (will be replaced by a default action,
+        # which returns the list of captures)
+        action = None if self.skip_actions else alt.action
+        if action is None and has_invalid:
+            action = ExprAction("UNREACHABLE") #XXX: ?
+        match action:
+            case None:
+                location_placeholders = unreachable_placeholders = False
+            case ExprAction(code=code):
+                assert code, "robustness check ?" # XXX: ? legacy assumption that it's not empty string
+                location_placeholders = "LOCATIONS" in code
+                unreachable_placeholders = "UNREACHABLE" in code
+            case StmtsAction(parts=parts):
+                location_placeholders = any("LOCATIONS" in part for part in parts)
+                unreachable_placeholders = any("UNREACHABLE" in part for part in parts)
+            case _:
+                raise RuntimeError("should be unreachable")
+        if action is None:
+            reified_action = None
+            used = None
+        else:
+            reified_action = self._reify_action_placeholders(
+                action, location_placeholders, unreachable_placeholders)
+            used = self.actually_used_names_in_reified_action(reified_action)
             if has_cut:
                 used.add("__cut")
+
+        # XXX: Legacy(?) assertion I don't really understand, originally inside print_action
+        if action is None and has_invalid:
+            assert unreachable_placeholders
 
         with self.local_variable_context():
             self.pre_action_stmts.clear()
@@ -501,10 +549,8 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
             else:
                 if has_cut:
                     self.print("__cut = False")
-                if is_loop:
-                    self.print("while (")
-                else:
-                    self.print("if (")
+                self.print(
+                    "while (" if self.current_rule_compile_type == RuleCompileType.LOOP else "if (")
                 with self.indent():
                     first = True
                     if has_invalid:
@@ -515,15 +561,12 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
                             first = False
                         else:
                             self.print("and")
-                        self.visit(item, used=used, unreachable=unreachable)
-                        if is_gather:
-                            self.print("is not None")
+                        self.visit(item, used=used, unreachable=unreachable_placeholders)
                 self.print("):")
 
             with self.indent():
                 # flake8 complains that visit_Alt is too complicated, so here we are :P
-                self.print_action(action_code, locations, unreachable,
-                                  is_gather, is_loop, has_invalid)
+                self.print_action(reified_action, location_placeholders, has_invalid)
 
             self.print("self.reset(mark)")
             # Skip remaining alternatives if a cut was reached.
@@ -532,9 +575,68 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
                 with self.indent():
                     self.add_return("FAILURE")
 
-    def has_invalid(self, node: Any) -> bool:
-        return self._invalidvisitor.visit(node)
+    def has_invalid(self, alt: Alt) -> bool:
+        return self._invalidvisitor.visit(alt)
 
-    #...
-    def actually_used_names_in_action(self, action: str) -> Set[str]:
-        return self._usednamesvisitor.visit(ast.parse(action))
+    # Note: type parameter is used to say it returns the same variant of Action as passed in
+    # (XXX: Doesn't work?)
+    def _reify_action_placeholders(
+        self,
+        action: ActionT,
+        location_placeholders: bool,
+        unreachable_placeholders: bool,
+    ) -> ActionT:
+        match action:
+            case ExprAction(code=code):
+                if location_placeholders:
+                    code = code.replace("LOCATIONS", self.location_formatting)
+                if unreachable_placeholders:
+                    code = code.replace("UNREACHABLE", self.unreachable_formatting)
+                return ExprAction(code) #type:ignore
+            case StmtsAction(parts=parts):
+                if not (location_placeholders or unreachable_placeholders):
+                    return action
+                def replace(part):
+                    if location_placeholders:
+                        part = part.replace("LOCATIONS", self.location_formatting)
+                    if unreachable_placeholders:
+                        part = part.replace("UNREACHABLE", self.unreachable_formatting)
+                    return part
+                return StmtsAction(list(map(replace, parts))) #type:ignore
+            case _:
+                raise RuntimeError("should be unreachable")
+
+    def actually_used_names_in_action(
+        self,
+        action: Action, 
+        location_placeholders: bool,
+        unreachable_placeholders: bool
+    ) -> Set[str]:
+        return self.actually_used_names_in_reified_action(self._reify_action_placeholders(
+            action, location_placeholders, unreachable_placeholders))
+
+    def actually_used_names_in_reified_action(self, action: Action) -> Set[str]:
+        """`action` must be *reified*:
+        must not contain LOCATIONS/UNREACHABLE placeholders that could
+        constitute invalid syntax.
+        If `action` may contain LOCATIONS/UNREACHABLE placeholders,
+        they must be reified beforehand with e.g. `self._reify_action_placeholders`
+        (alternatively, use `actually_used_names_in_action` instead).
+        """
+        # Walking an AST instead of just checking the tokens has an advantage that
+        # it deals with soft keywords like "match" and figures out
+        # whether they're keywords or identifiers
+
+        # Transform code into valid Python for AST parsing
+        match action:
+            case ExprAction(code=code):
+                pass
+            case StmtsAction(parts=parts):
+                code = "\n".join(parts)
+            case _:
+                raise RuntimeError("should be unreachable")
+        try:
+            a = ast.parse(code)
+        except Exception as e:
+            raise ASTParseError from e #pyright:ignore # XXX: Pyright bug?
+        return self._usednamesvisitor.visit(a)
