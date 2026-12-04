@@ -318,8 +318,9 @@ class Base(DefaultParser):
                         first_maybe_indented_lineno, dedent_chars - 1)
 
                 # (I think splitlines is strongly justifiable here :) )
-                lines = text.splitlines()
-                for lineno, line in enumerate(lines):
+                lines = text.splitlines(keepends=True)
+                for lineno, fullline in enumerate(lines):
+                    line, maybe_newline = (fullline[:-1], "\n") if fullline[-1] == "\n" else (fullline, "")
                     # Unlike many other parts of the code, it is okay here
                     # for the line to have less then `dedent_chars` characters
                     for colno, char in enumerate(line[:dedent_chars]):
@@ -341,32 +342,47 @@ class Base(DefaultParser):
                                   "consistent tab/space for the common indent part "
                                   f"(here it's first {dedent_chars} chars)."]
                                  if not line.lstrip() else [])
-
                         self.completely_propogate_parse_error = True
                         raise make_parse_error(
                             message, lineno, colno, line, lineno, colno, notes=notes)
 
-                    lines[lineno] = line[dedent_chars:]
 
-                code = "\n".join(lines)
+                    lines[lineno] = line[dedent_chars:] + maybe_newline
+
+                code = "".join(lines)
 
             else:
                 code = text
 
             # Put `code` into a Python tokenizer
-            # and split at NEWLINE tokens as strings.
+            # and split at NEWLINE/NL tokens as strings (include trailing newlines)
+            # but don't split at places where the behavior would be affected.
+            split_poses = []
+            depth = 0
+            start_tokens = {token.FSTRING_START}
+            end_tokens = {token.FSTRING_END}
+            if hasattr(token, "TSTRING_START") and hasattr(token, "TSTRING_END"):
+                start_tokens.add(token.TSTRING_START)
+                end_tokens.add(token.TSTRING_END)
             with StringIO(code) as sio:
-                token_gen = tokenize.generate_tokens(sio.readline)
-                # TODO: Deal with NLs immediately following NEWLINE
-                newline_poses = [_line_col_to_index(code, (t.start[0]-1, t.start[1]))
-                                 for t in token_gen if t.type == token.NEWLINE]
-            prev = -1
+                # Not the fastest method but okay enough
+                for t in tokenize.generate_tokens(sio.readline):
+                    if t.type in {token.NEWLINE, token.NL}:
+                        if depth == 0:
+                            split_poses.append(_line_col_to_index(code, (t.start[0]-1, t.start[1])))
+                    elif t.type in start_tokens:
+                        depth += 1
+                    elif t.type in end_tokens:
+                        depth -= 1
+            assert depth == 0, "Depth is not 0 when ending split pos computation?"
+            prev = 0
             parts = []
-            for pos in newline_poses:
-                parts.append(code[prev+1:pos])
-                prev = pos
-            if prev + 1 < len(code):
-                parts.append(code[prev+1:]) #XXX: ?
+            for pos in split_poses:
+                # Not `pos`, we're including the newline at `pos`
+                parts.append(code[prev:pos+1])
+                prev = pos + 1
+            if prev < len(code):
+                parts.append(code[prev:]) #XXX: ?
             if self._verbose:
                 print("  " * self._level + "## Parsed statements:", repr(parts))
             return StmtsAction(parts)

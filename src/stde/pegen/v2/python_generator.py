@@ -478,8 +478,15 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
 
         if isinstance(action, StmtsAction):
             assert self.current_rule_compile_type != RuleCompileType.LOOP, (
-                "LOOP compile type rules always have include-everything default action (ExprAction)")
-            self.print_parts(action.parts)
+                "LOOP compile type rules always have return-everything default action (ExprAction)")
+            for part in action.parts:
+                print("    "*self.level + part, file=self.file, end="")
+            if not action.parts[-1].endswith("\n"):
+                # No trailing newline at end of action code, compensate for it
+                # or the last line we just printed will amalgamate with the next line we print
+                self.print()
+            #XXX:?
+            #self.print("raise RuntimeError('Statements action did not return')")
             return
 
         if action is None:
@@ -504,7 +511,7 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
         has_invalid = self.has_invalid(alt)
 
         # None means no action (will be replaced by a default action,
-        # which is to return a list of captures)
+        # which returns the list of captures)
         action = None if self.skip_actions else alt.action
         if action is None and has_invalid:
             action = ExprAction("UNREACHABLE") #XXX: ?
@@ -633,7 +640,3 @@ class PythonParserGenerator(ParserGenerator, GrammarVisitor):
         except Exception as e:
             raise ASTParseError from e #pyright:ignore # XXX: Pyright bug?
         return self._usednamesvisitor.visit(a)
-
-    def print_parts(self, parts: list[str]) -> None:
-        for part in parts:
-            self.print(part)

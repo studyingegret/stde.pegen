@@ -355,31 +355,46 @@ def test_whitespace_only_lines(grammar: str) -> None:
 @pytest.mark.parametrize("grammar", [
 r"""
 start: {
+    if INPUT == 1:
 
-    x = 10
-    
-    y = x + 10
-    
-    for z in range(x, y):
-        
-        y += '''
-        
-            a
-        '''.count(" ") # should be 4
-    
-    return (
-        y
-    )
+        return 1
+
+    # I am a comment
+    if INPUT == 2:
+        # hello hello!
+        a = 2 # hello hello!
+        a += 0
+        return a
+
+    if INPUT == 3:
+
+        # hello hello!
+
+        return 3
+
+    if INPUT == 4:
+        it = f'''
+        [{
+        f\"\"\"
+            [{
+                1
+            }]
+        \"\"\"
+        :<20}]
+        '''
+        assert it == '\n    [\n        [1]\n       ]\n    '
+        return 4
 }
-"""
+""".replace('\\"', '"')
 ])
-def test_nls_and_indent_following_newline(grammar: str) -> None:
+def test_nls_and_indent_and_comments_following_newline_and_fstrings(grammar: str) -> None:
     grammar_ = load_grammar_from_string(grammar).grammar
     print(repr(grammar_))
     parser_code = (p := generate_code_from_grammar(grammar_)).parser_code
     assert parser_code is not None
     print(parser_code)
-    parser_class = generate_parser_from_code(parser_code).parser_class
-    result = parser_class.from_text("").start()
-    assert result == 60
+    for i in range(1, 5):
+        assert generate_parser_from_code(
+            parser_code, exec_ns={"INPUT": i}
+        ).parser_class.from_text("").start() == i
 
