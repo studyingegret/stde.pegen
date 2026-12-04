@@ -362,8 +362,8 @@ class Base(DefaultParser):
             start_tokens = {token.FSTRING_START}
             end_tokens = {token.FSTRING_END}
             if hasattr(token, "TSTRING_START") and hasattr(token, "TSTRING_END"):
-                start_tokens.add(token.TSTRING_START)
-                end_tokens.add(token.TSTRING_END)
+                start_tokens.add(token.TSTRING_START) #type:ignore
+                end_tokens.add(token.TSTRING_END) #type:ignore
             with StringIO(code) as sio:
                 # Not the fastest method but okay enough
                 for t in tokenize.generate_tokens(sio.readline):
